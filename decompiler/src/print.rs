@@ -4,7 +4,7 @@ use euphoria_engine::{Analysis, Listing};
 use iced_x86::Register;
 
 use crate::ir::{
-    Base, BinOp, CastKind, CmpOp, Expr, Func, Origin, Stmt, StmtKind, UnOp, Var, Width, mask,
+    Base, BinOp, CastKind, CmpOp, Expr, Func, Origin, Stmt, StmtKind, UnOp, Var, VarInfo, Width, mask,
     sign_extend,
 };
 use crate::structure::Node;
@@ -1015,30 +1015,92 @@ impl<'a> Printer<'a> {
                 self.put(name, TokenKind::Variable);
                 return;
             }
-            if let Expr::Bin(BinOp::Add, base, index, _) = addr
-                && let Expr::Var(var) = base.as_ref()
-                && self.pointers.get(var) == Some(&width)
-            {
-                let name = self.names[var].clone();
-                match index.as_ref() {
-                    Expr::Const(offset, _) => {
-                        let step = sign_extend(*offset, (self.func.bits / 8) as Width)
-                            / i64::from(width.max(1));
-                        self.put(name, TokenKind::Variable);
-                        self.plain("[");
-                        self.put(step.to_string(), TokenKind::Number);
-                        self.plain("]");
-                        return;
+            if let Expr::Bin(BinOp::Add, left, right, _) = addr {
+                let pair = match (left.as_ref(), right.as_ref()) {
+                    (Expr::Var(var), index) if self.pointers.get(var) == Some(&width) => {
+                        Some((*var, index))
                     }
-                    Expr::Bin(BinOp::Mul, value, scale, _) if matches!(scale.as_ref(), Expr::Const(size, _) if *size == u64::from(width)) =>
-                    {
-                        self.put(name, TokenKind::Variable);
-                        self.plain("[");
-                        self.expr(value, 0);
-                        self.plain("]");
-                        return;
+                    (index, Expr::Var(var)) if self.pointers.get(var) == Some(&width) => {
+                        Some((*var, index))
                     }
-                    _ => {}
+                    _ => None,
+                };
+                if let Some((var, index)) = pair {
+                    let name = self.names[var].clone();
+                    match index {
+                        Expr::Const(offset, _) => {
+                            let raw = sign_extend(*offset, (self.func.bits / 8) as Width);
+                            if raw % i64::from(width.max(1)) == 0 {
+                                let step = raw / i64::from(width.max(1));
+                                self.put(name, TokenKind::Variable);
+                                self.plain("[");
+                                self.put(step.to_string(), TokenKind::Number);
+                                self.plain("]");
+                                return;
+                            }
+                            self.plain("*(");
+                            self.put(int_type(width, true), TokenKind::Type);
+                            self.plain(" *)((char *)");
+                            self.put(name, TokenKind::Variable);
+                            self.plain(" + ");
+                            self.expr(index, 12);
+                            self.plain(")");
+                            return;
+                        }
+                        Expr::Bin(BinOp::Mul, value, scale, _) if matches!(scale.as_ref(), Expr::Const(size, _) if *size == u64::from(width)) =>
+                        {
+                            self.put(name, TokenKind::Variable);
+                            self.plain("[");
+                            self.expr(value, 0);
+                            self.plain("]");
+                            return;
+                        }
+                        Expr::Bin(BinOp::Add, a, b, _) => {
+                            let (value, scale, offset) = match (a.as_ref(), b.as_ref()) {
+                                (Expr::Bin(BinOp::Mul, value, scale, _), Expr::Const(offset, _)) => {
+                                    Some((value, scale, *offset))
+                                }
+                                (Expr::Const(offset, _), Expr::Bin(BinOp::Mul, value, scale, _)) => {
+                                    Some((value, scale, *offset))
+                                }
+                                _ => None,
+                            };
+                            if let Some((value, scale, offset)) = match (a.as_ref(), b.as_ref()) {
+                                (Expr::Bin(BinOp::Mul, value, scale, _), Expr::Const(offset, _)) => {
+                                    Some((value, scale, *offset))
+                                }
+                                (Expr::Const(offset, _), Expr::Bin(BinOp::Mul, value, scale, _)) => {
+                                    Some((value, scale, *offset))
+                                }
+                                _ => None,
+                            } && let Expr::Const(scale_value, _) = scale.as_ref()
+                            {
+                                let w = i64::from(width.max(1));
+                                let raw = sign_extend(offset, (self.func.bits / 8) as Width);
+                                let byte_scale = i64::try_from(*scale_value).unwrap_or(i64::MAX);
+                                if byte_scale % w == 0 && raw % w == 0 {
+                                    self.put(name, TokenKind::Variable);
+                                    self.plain("[(");
+                                    self.expr(value, 0);
+                                    self.plain(&format!(
+                                        ") * {} + {}]",
+                                        byte_scale / w,
+                                        raw / w
+                                    ));
+                                    return;
+                                }
+                                self.plain("*(");
+                                self.put(int_type(width, true), TokenKind::Type);
+                                self.plain(" *)((char *)");
+                                self.put(name, TokenKind::Variable);
+                                self.plain(" + ");
+                                self.expr(index, 12);
+                                self.plain(")");
+                                return;
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -1067,7 +1129,15 @@ impl<'a> Printer<'a> {
         self.plain("*(");
         self.put(kind, TokenKind::Type);
         self.plain(" *)");
-        self.expr(addr, 12);
+        let byte_arith = !float
+            && matches!(addr, Expr::Bin(BinOp::Add, base, _, _) if matches!(base.as_ref(), Expr::Var(var) if self.pointers.contains_key(var)));
+        if byte_arith {
+            self.plain("((char *)");
+            self.expr(addr, 12);
+            self.plain(")");
+        } else {
+            self.expr(addr, 12);
+        }
     }
 
     fn cast_prefix(&mut self, width: Width, signed: bool) {
@@ -1221,16 +1291,28 @@ impl<'a> Printer<'a> {
                     BinOp::And => self.binary(a, " & ", b, own),
                     BinOp::Or => self.binary(a, " | ", b, own),
                     BinOp::Xor => self.binary(a, " ^ ", b, own),
-                    BinOp::Shl => self.binary(a, " << ", b, own),
+                    BinOp::Shl => {
+                        if *width == 8 && matches!(a.as_ref(), Expr::Const(..)) {
+                            self.cast_prefix(8, false);
+                            self.expr(a, 12);
+                        } else {
+                            self.unsigned_view(a, *width);
+                        }
+                        self.plain(" << (");
+                        self.expr(b, own + 1);
+                        self.plain(&format!(" & {})", u32::from(*width) * 8 - 1));
+                    }
                     BinOp::Shr => {
                         self.unsigned_view(a, *width);
-                        self.plain(" >> ");
+                        self.plain(" >> (");
                         self.expr(b, own + 1);
+                        self.plain(&format!(" & {})", u32::from(*width) * 8 - 1));
                     }
                     BinOp::Sar => {
                         self.signed_view(a, *width);
-                        self.plain(" >> ");
+                        self.plain(" >> (");
                         self.expr(b, own + 1);
+                        self.plain(&format!(" & {})", u32::from(*width) * 8 - 1));
                     }
                     BinOp::SDiv | BinOp::SRem => {
                         self.signed_view(a, *width);
@@ -1241,6 +1323,27 @@ impl<'a> Printer<'a> {
                         self.unsigned_view(a, *width);
                         self.plain(if *op == BinOp::UDiv { " / " } else { " % " });
                         self.unsigned_view(b, *width);
+                    }
+                    BinOp::MulHiS | BinOp::MulHiU if *width == 8 => {
+                        self.plain("(");
+                        self.cast_prefix(8, *op == BinOp::MulHiS);
+                        self.plain("(");
+                        if *op == BinOp::MulHiS {
+                            self.plain("((__int128)");
+                            self.signed_view(a, 8);
+                        } else {
+                            self.plain("((unsigned __int128)");
+                            self.unsigned_view(a, 8);
+                        }
+                        self.plain(" * ");
+                        if *op == BinOp::MulHiS {
+                            self.plain("(__int128)");
+                            self.signed_view(b, 8);
+                        } else {
+                            self.plain("(unsigned __int128)");
+                            self.unsigned_view(b, 8);
+                        }
+                        self.plain(") >> 64))");
                     }
                     BinOp::MulHiS | BinOp::MulHiU => {
                         let name = if *op == BinOp::MulHiS {
@@ -1400,6 +1503,21 @@ fn returns_pointer(nodes: &[Node], pointers: &HashMap<Var, Width>) -> bool {
     found
 }
 
+fn expr_is_float(expr: &Expr, vars: &[VarInfo]) -> bool {
+    match expr {
+        Expr::Float(_) => true,
+        Expr::Var(var) => vars[var.0 as usize].float,
+        Expr::Cast(CastKind::ToFloat, _, _) => true,
+        Expr::Cast(CastKind::FromFloat, _, _) => false,
+        Expr::Cast(_, inner, _) => expr_is_float(inner, vars),
+        Expr::Bin(op, _, _, _) if matches!(op, BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv) => {
+            true
+        }
+        Expr::Select(_, a, b, _) => expr_is_float(a, vars) || expr_is_float(b, vars),
+        _ => false,
+    }
+}
+
 fn returned_width(nodes: &[Node], func: &Func) -> Option<(Width, bool)> {
     let mut best: Option<(Width, bool)> = None;
     fn walk(nodes: &[Node], func: &Func, best: &mut Option<(Width, bool)>) {
@@ -1409,6 +1527,7 @@ fn returned_width(nodes: &[Node], func: &Func) -> Option<(Width, bool)> {
                     let width = value.width(&func.vars);
                     let current = best.get_or_insert((width, false));
                     current.0 = current.0.max(width);
+                    current.1 |= expr_is_float(value, &func.vars);
                 }
                 Node::If { then, other, .. } => {
                     walk(then, func, best);

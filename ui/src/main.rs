@@ -14,6 +14,7 @@ mod plugin_view;
 mod public_view;
 mod recovery;
 mod samples;
+mod shield_view;
 mod sql_view;
 mod table;
 mod tabs;
@@ -88,6 +89,7 @@ enum Tab {
     },
     Patch,
     Advanced,
+    Hardening,
 }
 
 impl Tab {
@@ -317,6 +319,7 @@ struct App {
     attach: AttachState,
     network: NetworkState,
     advanced: AdvancedState,
+    shield: shield_view::ShieldState,
     android: AndroidRuntime,
     plugins: PluginPage,
     guide: Guide,
@@ -404,6 +407,9 @@ impl App {
                     match *loaded {
                         LoadedFile::Binary(mut project, view) => {
                             let live = project.live_base.is_some();
+                            let shield = Workspace::from_extras(&project.analysis.extras).shield;
+                            self.shield.config = shield.clone();
+                            self.debug.set_shield(shield);
                             project.public = PublicState::new(&project.analysis.sha256);
                             if !live {
                                 recovered = recovery::restore(&mut project);
@@ -489,6 +495,7 @@ impl App {
         let workspace = Workspace {
             names: project.names.clone(),
             comments: project.comments.clone(),
+            shield: self.shield.config.clone(),
         };
         let extras = workspace.merge(self.network.snapshot());
         self.file_job = Some(FileJob::save(path, Arc::clone(&project.analysis), extras));
@@ -957,6 +964,7 @@ impl App {
             }
 
             self.tab_button(ui, Tab::Advanced, "Advanced");
+            self.tab_button(ui, Tab::Hardening, "Hardening");
             if self.attach.is_attached() {
                 self.tab_button(ui, Tab::Patch, "Patch File");
             }
@@ -979,6 +987,7 @@ impl App {
                 .find(|info| info.plugin == plugin && info.tab == tab)
                 .map_or_else(String::new, |info| info.title),
             Tab::Advanced => "Advanced".to_owned(),
+            Tab::Hardening => "Hardening".to_owned(),
             Tab::Patch => "Patch File".to_owned(),
             tab => Tab::MAIN
                 .iter()
@@ -1103,6 +1112,20 @@ impl App {
                     .and_then(|project| project.listing.rows.get(project.cursor))
                     .map(|row| row.va);
                 advanced::show(ui, &mut self.advanced, self.project.as_ref(), cursor)
+            }
+            Tab::Hardening => {
+                let block = self
+                    .project
+                    .as_ref()
+                    .and_then(|project| debug_view::launch_problem(&project.analysis));
+                shield_view::show(
+                    ui,
+                    &mut self.shield,
+                    &mut self.debug,
+                    self.attach.is_attached(),
+                    block,
+                );
+                None
             }
             Tab::Patch => self.attach.patch_tab(ui),
             Tab::Debugger if self.attach.is_attached() => {
@@ -1244,6 +1267,7 @@ fn tab_anchor(tab: Tab) -> Option<&'static str> {
         Tab::Listing => Some("tab_listing"),
         Tab::Debugger => Some("tab_debugger"),
         Tab::Advanced => Some("tab_advanced"),
+        Tab::Hardening => Some("tab_hardening"),
         _ => None,
     }
 }

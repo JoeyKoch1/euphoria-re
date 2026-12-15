@@ -1,4 +1,5 @@
 use eframe::egui::{self, Color32, Rect, RichText, Sense, Ui};
+use euphoria_debugger::shield::ShieldConfig;
 use euphoria_debugger::{Command, Event, Launch, Session, Snapshot, StopReason, exception_name};
 use euphoria_engine::{Analysis, Arch, dataset};
 
@@ -53,6 +54,7 @@ pub struct DebugState {
     jump: Option<JumpEdit>,
     // Byte ranges Euphoria wrote into the running process, merged and sorted.
     patched: Vec<(u64, u64)>,
+    shield: ShieldConfig,
 }
 
 #[derive(Clone)]
@@ -237,7 +239,7 @@ fn pointer_width(snapshot: &Snapshot) -> usize {
     }
 }
 
-fn launch_problem(analysis: &Analysis) -> Option<String> {
+pub(crate) fn launch_problem(analysis: &Analysis) -> Option<String> {
     if !cfg!(all(windows, target_arch = "x86_64")) {
         return Some("The debugger runs on 64-bit Windows for now.".to_owned());
     }
@@ -254,6 +256,15 @@ fn launch_problem(analysis: &Analysis) -> Option<String> {
 }
 
 impl DebugState {
+    pub fn set_shield(&mut self, config: ShieldConfig) {
+        self.shield = config.clone();
+        self.send(Command::SetShield(config));
+    }
+
+    pub fn log_lines(&self) -> &[String] {
+        &self.log
+    }
+
     pub fn is_active(&self) -> bool {
         self.session.is_some()
     }
@@ -373,6 +384,7 @@ impl DebugState {
             entry: analysis.entry,
             breakpoints: project.breakpoints.iter().copied().collect(),
             hide_console: false,
+            shield: self.shield.clone(),
         }));
     }
 

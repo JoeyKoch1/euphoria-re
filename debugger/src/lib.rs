@@ -2,6 +2,7 @@
 mod windows;
 
 pub mod live;
+pub mod shield;
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -22,6 +23,7 @@ pub struct Launch {
     // Addresses as the analysis sees them. The session moves them to where the program loaded.
     pub breakpoints: Vec<u64>,
     pub hide_console: bool,
+    pub shield: shield::ShieldConfig,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,6 +41,7 @@ pub enum Command {
     WriteMemory { address: u64, bytes: Vec<u8> },
     WriteRegister { name: &'static str, value: u64 },
     SelectThread(u32),
+    SetShield(shield::ShieldConfig),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

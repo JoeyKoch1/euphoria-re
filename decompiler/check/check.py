@@ -23,6 +23,11 @@ FUNCS = {
     'f_many': 'int(int,int,int,int,int,int)', 'f_callmany': 'int(int)', 'f_ptr': 'ptr', 'f_local': 'int(int)',
     'f_strlen': 'str', 'f_pair': 'pair', 'f_scale': 'scale', 'f_fib': 'int(int)',
     'f_i64div': 'int64_t(int64_t,int64_t)', 'f_uadd': 'unsigned(unsigned,unsigned)',
+    'f_addd': 'double(double,double)', 'f_mixd': 'int(double,int)', 'f_callmixd': 'int(int)',
+    'f_udiv10': 'uint64_t(uint64_t)', 'f_sdiv10': 'int64_t(int64_t)', 'f_big': 'int64_t(int)',
+    'f_fwd_big': 'int64_t(int)', 'f_rot3': 'unsigned(unsigned)', 'f_rotn': 'unsigned(unsigned,unsigned)',
+    'f_bit64': 'uint64_t(unsigned)', 'f_sarr': 'sarr', 'f_bitset': 'bitset',
+    'f_addlo': 'uint64_t(uint64_t,uint64_t)',
 }
 VALUES = [-1000, -37, -9, -5, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 15, 19, 20, 21, 27, 100, 97, 1000]
 
@@ -119,6 +124,12 @@ def driver(prefix):
         if name == 'f_fib':
             out.append(f'for (int n = 0; n < 13; n++) printf("{name} %d %d\\n", n, (int){prefix}{name}(n));')
             continue
+        if sig == 'sarr':
+            out.append(f'{{ struct {{ int a, b; }} p[3] = {{{{1, 10}}, {{2, 20}}, {{3, 30}}}}; for (int n = 0; n < 5; n++) printf("{name} %d %d\\n", n - 1, (int){prefix}{name}((void*)p, n - 1)); }}')
+            continue
+        if sig == 'bitset':
+            out.append(f'{{ static const int idx[8] = {{0, 7, 8, 31, 32, 40, 63, 100}}; for (int n = 0; n < 8; n++) {{ unsigned d[4] = {{0, 0, 0, 0}}; unsigned i = (unsigned)idx[n]; {prefix}{name}((void*)d, i); printf("{name} %u %u %u %u %u\\n", i, d[0], d[1], d[2], d[3]); }} }}')
+            continue
         args = sig[sig.index('(') + 1:-1].split(',')
         loops = ''
         call = []
@@ -138,12 +149,14 @@ VDECL = 'static const int V[] = {' + ','.join(map(str, VALUES)) + '};\n'
 def prototypes():
     protos = ''
     for name, sig in FUNCS.items():
-        if sig in ('ptr', 'pair'):
+        if sig in ('ptr', 'pair', 'sarr'):
             protos += f'int {name}(void*,int);\n'
         elif sig == 'str':
             protos += f'int {name}(void*);\n'
         elif sig == 'scale':
             protos += f'void {name}(void*,int,int);\n'
+        elif sig == 'bitset':
+            protos += f'void {name}(void*,unsigned);\n'
         else:
             ret = sig[:sig.index('(')]
             protos += f'{ret} {name}({sig[sig.index("(")+1:-1]});\n'
@@ -208,7 +221,10 @@ def compare_outputs(expected, got):
 def write_pseudocode(texts, path):
     c = ('#include <stdio.h>\n#include <stdint.h>\n#include <string.h>\n#include <math.h>\n'
          'static int32_t __mulhs(int32_t a,int32_t b){return (int64_t)a*b>>32;}\n'
-         'static uint32_t __mulhu(uint32_t a,uint32_t b){return (uint64_t)a*b>>32;}\n')
+         'static uint32_t __mulhu(uint32_t a,uint32_t b){return (uint64_t)a*b>>32;}\n'
+         'static uint32_t __rotl(uint32_t a,unsigned b){b&=31;return (a<<b)|(a>>((32-b)&31));}\n'
+         'static uint32_t __rotr(uint32_t a,unsigned b){b&=31;return (a>>b)|(a<<((32-b)&31));}\n'
+         'static int __flag_b(void){return 0;}\n')
     for name, text in texts.items():
         sig = re.search(r'^\S.*\b' + name + r'\(.*\)$', text, re.M)
         if sig:

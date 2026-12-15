@@ -30,6 +30,7 @@ fn start(folder: &str, breakpoints: Vec<u64>) -> Option<(Session, u64, u32)> {
         entry,
         breakpoints,
         hide_console: true,
+        shield: Default::default(),
     });
     Some((session, entry, bits))
 }
@@ -227,6 +228,13 @@ fn reports_a_program_that_cannot_start() {
         entry: 0,
         breakpoints: Vec::new(),
         hide_console: true,
+        shield: Default::default(),
     });
-    assert!(matches!(session.wait(WAIT), Some(Event::Failed(_))));
+    loop {
+        match session.wait(WAIT) {
+            Some(Event::Failed(_)) => break,
+            Some(_) => continue,
+            None => panic!("timed out waiting for the failure"),
+        }
+    }
 }

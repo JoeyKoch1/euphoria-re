@@ -5,6 +5,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::time::Instant;
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction};
 use windows_sys::Win32::Foundation::{
@@ -14,20 +15,26 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
 use windows_sys::Win32::System::Diagnostics::Debug::{
     CONTEXT, CREATE_PROCESS_DEBUG_EVENT, CREATE_THREAD_DEBUG_EVENT, ContinueDebugEvent,
-    DEBUG_EVENT, DebugBreakProcess, EXCEPTION_DEBUG_EVENT, EXIT_PROCESS_DEBUG_EVENT,
+    DEBUG_EVENT, DebugBreakProcess, DebugSetProcessKillOnExit, EXCEPTION_DEBUG_EVENT,
+    EXIT_PROCESS_DEBUG_EVENT,
     EXIT_THREAD_DEBUG_EVENT, FlushInstructionCache, GetThreadContext, LOAD_DLL_DEBUG_EVENT,
     OUTPUT_DEBUG_STRING_EVENT, RIP_EVENT, ReadProcessMemory, SetThreadContext,
     UNLOAD_DLL_DEBUG_EVENT, WOW64_CONTEXT, WaitForDebugEvent, Wow64GetThreadContext,
     Wow64SetThreadContext, WriteProcessMemory,
 };
+use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
 use windows_sys::Win32::System::Threading::{
-    CREATE_NEW_CONSOLE, CREATE_NO_WINDOW, CreateProcessW, DEBUG_ONLY_THIS_PROCESS,
-    PROCESS_INFORMATION, STARTUPINFOW, TerminateProcess,
+    CREATE_NEW_CONSOLE, CREATE_NO_WINDOW, CreateProcessAsUserW, CreateProcessW,
+    DEBUG_ONLY_THIS_PROCESS, PROCESS_INFORMATION, STARTUPINFOW, ResumeThread, SuspendThread,
+    TerminateProcess,
 };
 
 use crate::{
     CODE_LINES, Command, Event, Launch, Module, STACK_SLOTS, Snapshot, StopReason, disassemble,
+    shield::ShieldConfig,
 };
+
+mod containment;
 
 const WAIT_MILLISECONDS: u32 = 20;
 const CONTEXT_FLAGS_64: u32 = 0x0010_0003;
@@ -78,11 +85,26 @@ struct Debugger {
     event_thread: u32,
     view_thread: u32,
     exception_reason: Option<StopReason>,
+    shield: ShieldConfig,
+    job: Option<HANDLE>,
+    frozen: Vec<u32>,
+    temporary_thread: u32,
+    temporary_sp: Option<u64>,
+    started: Option<Instant>,
+    bare_metal_warned: bool,
 }
 
 pub fn run(launch: Launch, commands: Receiver<Command>, events: Sender<Event>) {
+    let shield = launch.shield.clone();
     let mut debugger = Debugger {
         launch,
+        shield,
+        job: None,
+        frozen: Vec::new(),
+        temporary_thread: 0,
+        temporary_sp: None,
+        started: None,
+        bare_metal_warned: false,
         commands,
         events,
         process: ptr::null_mut(),
@@ -109,6 +131,7 @@ pub fn run(launch: Launch, commands: Receiver<Command>, events: Sender<Event>) {
         return;
     }
     debugger.main_loop();
+    debugger.close_job();
 }
 
 fn wide(text: &OsStr) -> Vec<u16> {
@@ -166,23 +189,65 @@ impl Debugger {
             ..unsafe { mem::zeroed() }
         };
         let mut info: PROCESS_INFORMATION = unsafe { mem::zeroed() };
+        let flags = DEBUG_ONLY_THIS_PROCESS | console;
+        let token = if self.shield.restricted_token {
+            let (token, warning) = containment::restricted_token()?;
+            if let Some(warning) = warning {
+                self.log(format!("{warning}. Continuing with stripped privileges only."));
+            }
+            Some(token)
+        } else {
+            None
+        };
         let created = unsafe {
-            CreateProcessW(
-                application.as_ptr(),
-                line.as_mut_ptr(),
-                ptr::null(),
-                ptr::null(),
-                0,
-                DEBUG_ONLY_THIS_PROCESS | console,
-                ptr::null(),
-                directory.as_ptr(),
-                &startup,
-                &mut info,
-            )
+            match token {
+                Some(token) => {
+                    let made = CreateProcessAsUserW(
+                        token,
+                        application.as_ptr(),
+                        line.as_mut_ptr(),
+                        ptr::null(),
+                        ptr::null(),
+                        0,
+                        flags,
+                        ptr::null(),
+                        directory.as_ptr(),
+                        &startup,
+                        &mut info,
+                    );
+                    CloseHandle(token);
+                    made
+                }
+                None => CreateProcessW(
+                    application.as_ptr(),
+                    line.as_mut_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                    flags,
+                    ptr::null(),
+                    directory.as_ptr(),
+                    &startup,
+                    &mut info,
+                ),
+            }
         };
         if created == 0 {
             return Err(system_error("Starting the program"));
         }
+        match containment::create_job(&self.shield) {
+            Ok(Some(job)) => {
+                self.job = Some(job);
+                if unsafe { AssignProcessToJobObject(job, info.hProcess) } == 0 {
+                    self.log(system_error("Assigning the program to the containment job"));
+                } else {
+                    self.log("Containment job assigned.".to_owned());
+                }
+            }
+            Ok(None) => {}
+            Err(message) => self.log(message),
+        }
+        self.started = Some(Instant::now());
         unsafe {
             CloseHandle(info.hThread);
             CloseHandle(info.hProcess);
@@ -214,6 +279,19 @@ impl Debugger {
 
             let mut event: DEBUG_EVENT = unsafe { mem::zeroed() };
             if unsafe { WaitForDebugEvent(&mut event, WAIT_MILLISECONDS) } == 0 {
+                if !self.stopping
+                    && self.shield.timeout_secs > 0
+                    && self
+                        .started
+                        .is_some_and(|started| started.elapsed().as_secs() >= self.shield.timeout_secs)
+                {
+                    let seconds = self.shield.timeout_secs;
+                    self.shield.timeout_secs = 0;
+                    self.log(format!(
+                        "Run time limit of {seconds} seconds reached. Stopping the program."
+                    ));
+                    self.terminate();
+                }
                 continue;
             }
             if self.handle_event(&event) {
@@ -230,7 +308,7 @@ impl Debugger {
             Command::StepOut => self.resume(Goal::StepOut),
             Command::RunTo(image) => {
                 let address = self.rebase(image);
-                self.set_temporary(address);
+                self.set_temporary_any(address);
                 self.resume(Goal::Run);
             }
             Command::Pause => {}
@@ -260,7 +338,8 @@ impl Debugger {
             Command::Stop => self.terminate(),
             Command::AddBreakpoint(_)
             | Command::RemoveBreakpoint(_)
-            | Command::ReadMemory { .. } => self.handle_any(command),
+            | Command::ReadMemory { .. }
+            | Command::SetShield(_) => self.handle_any(command),
             Command::WriteMemory { .. } | Command::WriteRegister { .. } => {
                 self.log("Pause the program before editing memory or registers.".to_owned());
             }
@@ -282,6 +361,9 @@ impl Debugger {
                 let bytes = self.read(address, len.min(MAX_MEMORY_READ));
                 self.emit(Event::Memory { address, bytes });
             }
+            Command::SetShield(config) => {
+                self.shield = config;
+            }
             _ => {}
         }
     }
@@ -290,8 +372,15 @@ impl Debugger {
         image.wrapping_add_signed(self.delta)
     }
 
+    fn close_job(&mut self) {
+        if let Some(job) = self.job.take() {
+            unsafe { CloseHandle(job) };
+        }
+    }
+
     fn terminate(&mut self) {
         self.stopping = true;
+        self.frozen.clear();
         if !self.process.is_null() {
             unsafe { TerminateProcess(self.process, 1) };
         }
@@ -314,12 +403,31 @@ impl Debugger {
     fn handle_event(&mut self, event: &DEBUG_EVENT) -> bool {
         self.pending = Some((event.dwProcessId, event.dwThreadId));
         self.event_thread = event.dwThreadId;
+        if self.shield.watch_critical
+            && !self.process.is_null()
+            && matches!(containment::clear_break_on_termination(self.process), Ok(true))
+        {
+            self.log("Cleared a break-on-termination flag the program had set.".to_owned());
+        }
         let mut stopped = false;
 
         match event.dwDebugEventCode {
             CREATE_PROCESS_DEBUG_EVENT => {
                 let info = unsafe { event.u.CreateProcessInfo };
                 self.process = info.hProcess;
+                if unsafe { DebugSetProcessKillOnExit(0) } == 0 {
+                    self.log(system_error("Letting the program outlive Euphoria"));
+                }
+                if self.shield.bare_metal_warning
+                    && !self.bare_metal_warned
+                    && !containment::hypervisor_present()
+                {
+                    self.bare_metal_warned = true;
+                    self.log(
+                        "No hypervisor detected. Run untrusted programs in a VM with a snapshot."
+                            .to_owned(),
+                    );
+                }
                 self.threads.insert(event.dwThreadId, info.hThread);
                 let base = info.lpBaseOfImage as u64;
                 self.delta = base.wrapping_sub(self.launch.image_base) as i64;
@@ -343,6 +451,7 @@ impl Debugger {
             }
             EXIT_THREAD_DEBUG_EVENT => {
                 self.threads.remove(&event.dwThreadId);
+                self.frozen.retain(|tid| *tid != event.dwThreadId);
             }
             LOAD_DLL_DEBUG_EVENT => {
                 let info = unsafe { event.u.LoadDll };
@@ -383,6 +492,8 @@ impl Debugger {
             EXCEPTION_DEBUG_EVENT => stopped = self.handle_exception(event),
             EXIT_PROCESS_DEBUG_EVENT => {
                 let code = unsafe { event.u.ExitProcess }.dwExitCode;
+                self.frozen.clear();
+                self.close_job();
                 self.continue_pending();
                 self.emit(Event::Exited(code));
                 return true;
@@ -447,6 +558,10 @@ impl Debugger {
                     self.pass_exception = true;
                     return false;
                 }
+                if !self.shield.exception_policy.should_stop(first_chance) {
+                    self.pass_exception = true;
+                    return false;
+                }
                 self.pass_exception = true;
                 self.stop(StopReason::Exception {
                     code: raw,
@@ -460,10 +575,24 @@ impl Debugger {
     fn handle_break(&mut self, code: i32, address: u64, first_chance: bool) -> bool {
         if self.breakpoints.contains_key(&address) {
             self.set_ip(address);
-            let was_temporary = self.temporary == Some(address);
+            let was_temporary = self.temporary == Some(address)
+                && (self.temporary_thread == 0 || self.temporary_thread == self.event_thread);
+            if self.temporary == Some(address) && !was_temporary {
+                self.step_past_breakpoint();
+                return false;
+            }
+            if was_temporary
+                && let Some(expected_sp) = self.temporary_sp
+                && self.registers_of(self.event_thread).1 != expected_sp
+            {
+                self.step_past_breakpoint();
+                return false;
+            }
             let user = self.breakpoints[&address].user;
             if was_temporary {
                 self.temporary = None;
+                self.temporary_thread = 0;
+                self.temporary_sp = None;
                 if !user {
                     self.remove_breakpoint(address);
                 }
@@ -513,6 +642,7 @@ impl Debugger {
         if let Some(address) = self.rearm.take() {
             self.write_byte(address, INT3);
         }
+        self.unfreeze_threads();
         match self.goal {
             Goal::Run => false,
             Goal::StepOne => {
@@ -553,11 +683,33 @@ impl Debugger {
 
     fn step_past_breakpoint(&mut self) {
         let ip = self.registers_of(self.event_thread).0;
-        if let Some(breakpoint) = self.breakpoints.get(&ip) {
-            let original = breakpoint.original;
-            self.write_byte(ip, original);
-            self.rearm = Some(ip);
-            self.set_trap();
+        let Some(breakpoint) = self.breakpoints.get(&ip) else {
+            return;
+        };
+        let original = breakpoint.original;
+        self.freeze_other_threads();
+        self.write_byte(ip, original);
+        self.rearm = Some(ip);
+        self.set_trap();
+    }
+
+    fn freeze_other_threads(&mut self) {
+        if !self.frozen.is_empty() {
+            return;
+        }
+        let event_thread = self.event_thread;
+        for (&tid, &handle) in &self.threads {
+            if tid != event_thread && unsafe { SuspendThread(handle) } != u32::MAX {
+                self.frozen.push(tid);
+            }
+        }
+    }
+
+    fn unfreeze_threads(&mut self) {
+        for tid in std::mem::take(&mut self.frozen) {
+            if let Some(&handle) = self.threads.get(&tid) {
+                unsafe { ResumeThread(handle) };
+            }
         }
     }
 
@@ -591,7 +743,10 @@ impl Debugger {
             || insn.has_repe_prefix()
             || insn.has_repne_prefix();
         if steps_past {
-            self.set_temporary(insn.next_ip());
+            let sp = self.registers_of(self.event_thread).1;
+            let next = insn.next_ip();
+            self.set_temporary(next);
+            self.temporary_sp = Some(sp);
             self.resume(Goal::Run);
         } else {
             self.resume(Goal::StepOne);
@@ -599,13 +754,25 @@ impl Debugger {
     }
 
     fn set_temporary(&mut self, address: u64) {
+        let owner = self.event_thread;
+        self.set_temporary_owned(address, owner);
+    }
+
+    fn set_temporary_any(&mut self, address: u64) {
+        self.set_temporary_owned(address, 0);
+    }
+
+    fn set_temporary_owned(&mut self, address: u64, owner: u32) {
         if let Some(previous) = self.temporary.take()
             && self.breakpoints.get(&previous).is_some_and(|bp| !bp.user)
         {
             self.remove_breakpoint(previous);
         }
+        self.temporary_thread = 0;
+        self.temporary_sp = None;
         self.add_breakpoint(address, false);
         self.temporary = Some(address);
+        self.temporary_thread = owner;
     }
 
     fn add_breakpoint(&mut self, address: u64, user: bool) {

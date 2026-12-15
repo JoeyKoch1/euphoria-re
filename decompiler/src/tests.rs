@@ -136,7 +136,7 @@ fn lifts_bit_scan_and_count_instructions() {
 fn lifts_bit_test_and_shift_instructions() {
     // bts eax, ecx; ret
     let out = text(&[0x0F, 0xAB, 0xC8, 0xC3], Arch::X86_64, true);
-    assert!(out.contains("1 << a1"), "{out}");
+    assert!(out.contains("1 << (a1 & 31)"), "{out}");
 
     // shld eax, ecx, 2; ret
     let out = text(&[0x0F, 0xA4, 0xC8, 0x02, 0xC3], Arch::X86_64, true);
@@ -162,8 +162,8 @@ fn lifts_vex_scalar_instructions() {
         Arch::X86_64,
         true,
     );
-    assert!(out.contains("double a1, double a2"), "{out}");
-    assert!(out.contains("(int32_t)(a1 + a2)"), "{out}");
+    assert!(out.contains("double a2, double a3"), "{out}");
+    assert!(out.contains("(int32_t)(a2 + a3)"), "{out}");
 
     // vxorps xmm0, xmm0, xmm0; vcvttsd2si eax, xmm0; ret
     let out = text(

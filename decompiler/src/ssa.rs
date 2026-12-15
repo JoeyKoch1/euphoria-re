@@ -603,6 +603,34 @@ pub fn resolve_calls(func: &mut Func, params_of: &dyn Fn(u64) -> Option<usize>) 
                 entry || is_defined(var, func, &phis, &mut HashSet::new())
             };
 
+            if !func.win64 && func.bits == 64 {
+                let mut grouped: Vec<Expr> = candidates
+                    .registers
+                    .iter()
+                    .filter(|var| defined(**var))
+                    .map(|var| Expr::Var(*var))
+                    .collect();
+                grouped.extend(
+                    candidates
+                        .floats
+                        .iter()
+                        .filter(|var| defined(**var))
+                        .map(|var| Expr::Var(*var)),
+                );
+                grouped.extend(
+                    candidates
+                        .slot_vars
+                        .iter()
+                        .filter(|var| defined(**var))
+                        .map(|var| Expr::Var(*var)),
+                );
+                if let Some(known) = known {
+                    grouped.truncate(known);
+                }
+                resolved.push((block_index, stmt_index, grouped));
+                continue;
+            }
+
             let positional = candidates.registers.len();
             let slot_count = candidates.slot_vars.len();
             let total = positional + slot_count;
@@ -1017,13 +1045,6 @@ pub fn narrow(func: &mut Func) {
             }
         }
         for expr in block.term.exprs() {
-            if matches!(block.term, Term::Return(_))
-                && let Expr::Var(var) = expr
-            {
-                let entry = wanted.entry(*var).or_insert(0);
-                *entry = (*entry).max(4);
-                continue;
-            }
             scan(expr, &mut wanted, &mut blocked);
         }
     }
@@ -1419,26 +1440,40 @@ pub fn parameters(func: &Func) -> Vec<(Var, Base)> {
         .map(|var| (func.vars[var.0 as usize].base, *var))
         .collect();
 
-    let mut params: Vec<(Option<Var>, Base)> = arg_registers(func.bits, func.win64)
-        .iter()
-        .map(|&register: &Register| {
-            let base = Base::Reg(register);
-            (entries.get(&base).copied(), base)
-        })
-        .collect();
+    let mut params: Vec<(Option<Var>, Base)> = if func.win64 && func.bits == 64 {
+        (0..4u32)
+            .map(|index| {
+                let int_base = Base::Reg(arg_registers(func.bits, func.win64)[index as usize]);
+                let float_base = Base::Reg(Register::XMM0 + index);
+                match entries.get(&float_base) {
+                    Some(var) => (Some(*var), float_base),
+                    None => (entries.get(&int_base).copied(), int_base),
+                }
+            })
+            .collect()
+    } else {
+        arg_registers(func.bits, func.win64)
+            .iter()
+            .map(|&register: &Register| {
+                let base = Base::Reg(register);
+                (entries.get(&base).copied(), base)
+            })
+            .collect()
+    };
 
     while params.last().is_some_and(|(var, _)| var.is_none()) {
         params.pop();
     }
-    let float_args = match (func.bits, func.win64) {
-        (32, _) => 0,
-        (_, true) => 4,
-        _ => 8,
-    };
-    for index in 0..float_args {
-        let base = Base::Reg(Register::XMM0 + index);
-        if let Some(var) = entries.get(&base) {
-            params.push((Some(*var), base));
+    if !func.win64 {
+        let float_args = match func.bits {
+            32 => 0,
+            _ => 8,
+        };
+        for index in 0..float_args {
+            let base = Base::Reg(Register::XMM0 + index);
+            if let Some(var) = entries.get(&base) {
+                params.push((Some(*var), base));
+            }
         }
     }
 

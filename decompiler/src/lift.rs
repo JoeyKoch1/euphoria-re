@@ -1504,12 +1504,34 @@ impl Lifter<'_> {
                 let width = self.op_size(insn, 0);
                 let a = self.read_op(insn, 0, width);
                 let count = self.read_op(insn, 1, 1);
-                let name = if insn.mnemonic() == M::Rol {
-                    "__rotl"
-                } else {
-                    "__rotr"
+                let count = match count {
+                    Expr::Const(value, _) => Expr::Const(value, width),
+                    other => Expr::cast(CastKind::Zext, other, width),
                 };
-                let value = Expr::Intrinsic(name.into(), vec![a, count], width);
+                let bits = u64::from(u32::from(width) * 8);
+                let mask = Expr::Const(bits - 1, width);
+                let count = Expr::bin(BinOp::And, count, mask.clone(), width);
+                let rev = Expr::bin(
+                    BinOp::And,
+                    Expr::bin(BinOp::Sub, Expr::Const(bits, width), count.clone(), width),
+                    mask,
+                    width,
+                );
+                let value = if insn.mnemonic() == M::Rol {
+                    Expr::bin(
+                        BinOp::Or,
+                        Expr::bin(BinOp::Shl, a.clone(), count, width),
+                        Expr::bin(BinOp::Shr, a, rev, width),
+                        width,
+                    )
+                } else {
+                    Expr::bin(
+                        BinOp::Or,
+                        Expr::bin(BinOp::Shr, a.clone(), count, width),
+                        Expr::bin(BinOp::Shl, a, rev, width),
+                        width,
+                    )
+                };
                 self.write_op(insn, 0, value, width);
                 self.state.flags = Flags::Unknown;
             }
@@ -1655,15 +1677,23 @@ impl Lifter<'_> {
                 let carry = self.condition(ConditionCode::b);
                 let a = self.read_op(insn, 0, width);
                 let b = self.read_op(insn, 1, width);
-                let op = if insn.mnemonic() == M::Adc {
-                    BinOp::Add
-                } else {
-                    BinOp::Sub
-                };
+                let is_add = insn.mnemonic() == M::Adc;
+                let op = if is_add { BinOp::Add } else { BinOp::Sub };
                 let carry = Expr::cast(CastKind::Zext, carry, width);
-                let value = Expr::bin(op, Expr::bin(op, a, b, width), carry, width);
-                self.write_op(insn, 0, value, width);
-                self.state.flags = Flags::Unknown;
+                let total = Expr::bin(op, Expr::bin(op, a.clone(), b.clone(), width), carry.clone(), width);
+                let carry_out = if is_add {
+                    Expr::cmp(CmpOp::ULt, total.clone(), a, width)
+                } else {
+                    let b_plus = Expr::bin(BinOp::Add, b.clone(), carry, width);
+                    Expr::Either(
+                        Box::new(Expr::cmp(CmpOp::ULt, a, b_plus.clone(), width)),
+                        Box::new(Expr::cmp(CmpOp::ULt, b_plus, b, width)),
+                    )
+                };
+                let carry_var = self.flag_var(true, 1);
+                self.assign(carry_var, Expr::cast(CastKind::Trunc, carry_out, 1));
+                self.state.flags = Flags::Carry;
+                self.write_op(insn, 0, total, width);
             }
             M::Call => self.call(insn),
             M::Int3 => self.emit(StmtKind::Opaque {
@@ -1671,6 +1701,35 @@ impl Lifter<'_> {
                 defs: Vec::new(),
                 uses: Vec::new(),
             }),
+            M::Movd | M::Movq => {
+                let width = self.op_size(insn, 0).max(4).min(8);
+                if insn.op0_kind() == OpKind::Register && is_vector(insn.op0_register()) {
+                    let value = self.read_op(insn, 1, width);
+                    let value = match value {
+                        Expr::Const(bits, _) if width == 8 => Expr::Float(f64::from_bits(bits)),
+                        Expr::Const(bits, _) => {
+                            Expr::Float(f64::from(f32::from_bits(bits as u32)))
+                        }
+                        other => other,
+                    };
+                    self.write_reg(insn.op0_register(), value);
+                } else if insn.op1_kind() == OpKind::Register && is_vector(insn.op1_register()) {
+                    let value = self.read_reg(insn.op1_register());
+                    let value = match value {
+                        Expr::Float(number) if width == 8 => {
+                            Expr::Const(number.to_bits(), width)
+                        }
+                        Expr::Float(number) => {
+                            Expr::Const((number as f32).to_bits() as u64, width)
+                        }
+                        other => other,
+                    };
+                    self.write_op(insn, 0, value, width);
+                } else {
+                    let value = self.read_op(insn, 1, width);
+                    self.write_op(insn, 0, value, width);
+                }
+            }
             M::Movss | M::Cvtss2sd => self.float_move(insn, 4),
             M::Movsd
                 if insn.op0_kind() == OpKind::Register || insn.op1_kind() == OpKind::Register =>
@@ -2085,7 +2144,7 @@ pub fn lift(
     }
 
     // Blocks no path reaches become empty stops, so indexes stay valid until the SSA pass drops them.
-    let blocks = blocks
+    let mut blocks: Vec<Block> = blocks
         .into_iter()
         .zip(&raw)
         .map(|(block, source)| {
@@ -2098,6 +2157,28 @@ pub fn lift(
             })
         })
         .collect();
+
+    let rax_var = lifter.by_base.get(&Base::Reg(Register::RAX)).copied();
+    let xmm0_var = lifter.by_base.get(&Base::Reg(Register::XMM0)).copied();
+    if let (Some(rax), Some(xmm0)) = (rax_var, xmm0_var) {
+        let assigned = |target: Var| {
+            blocks.iter().any(|block| {
+                block.stmts.iter().any(|stmt| {
+                    matches!(&stmt.kind, StmtKind::Assign { var, .. } if *var == target)
+                        || matches!(&stmt.kind, StmtKind::Call { ret: Some(var), .. } if *var == target)
+                })
+            })
+        };
+        if !assigned(rax) && assigned(xmm0) {
+            for block in &mut blocks {
+                if let Term::Return(Some(Expr::Var(var))) = &mut block.term
+                    && *var == rax
+                {
+                    *var = xmm0;
+                }
+            }
+        }
+    }
 
     let mut func = Func {
         va: function.va,

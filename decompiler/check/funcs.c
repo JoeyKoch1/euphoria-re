@@ -64,3 +64,16 @@ NI void f_scale(int *p, int n, int k) { for (int i = 0; i < n; i++) p[i] = p[i] 
 NI int f_fib(int n) { return n < 2 ? n : f_fib(n - 1) + f_fib(n - 2); }
 NI int64_t f_i64div(int64_t a, int64_t b) { return b ? a / b + a % b : 0; }
 NI unsigned f_uadd(unsigned a, unsigned b) { return a * 3u + b; }
+NI double f_addd(double a, double b) { return a + b; }
+NI int f_mixd(double a, int b) { return b + (int)a; }
+NI int f_callmixd(int seed) { return f_mixd(2.5, 40) + seed; }
+NI uint64_t f_udiv10(uint64_t a) { return a / 10; }
+NI int64_t f_sdiv10(int64_t a) { return a / 10; }
+NI int64_t f_big(int z) { return (int64_t)4000000000LL + z; }
+NI int64_t f_fwd_big(int z) { return f_big(z); }
+NI unsigned f_rot3(unsigned x) { return (x << 3) | (x >> 29); }
+NI unsigned f_rotn(unsigned x, unsigned n) { unsigned k = n & 31; return (x << k) | (x >> (32 - k)); }
+NI uint64_t f_bit64(unsigned i) { return 1ULL << i; }
+NI int f_sarr(struct pair *p, int i) { return p[i].b; }
+NI void f_bitset(unsigned *a, unsigned i) { a[i >> 5] |= 1u << (i & 31); }
+NI uint64_t f_addlo(uint64_t a, uint64_t b) { return (uint64_t)((unsigned __int128)a + b); }

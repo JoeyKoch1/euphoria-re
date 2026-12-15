@@ -10,6 +10,8 @@ pub struct Workspace {
     pub names: BTreeMap<u64, String>,
     #[serde(default)]
     pub comments: BTreeMap<u64, String>,
+    #[serde(default)]
+    pub shield: euphoria_debugger::shield::ShieldConfig,
 }
 
 impl Workspace {
@@ -71,9 +73,10 @@ mod tests {
                 .is_empty()
         );
         let merged = Workspace::default().merge(Value::Null);
-        assert_eq!(
-            merged["workspace"],
-            serde_json::json!({ "names": {}, "comments": {} })
-        );
+        assert_eq!(merged["workspace"]["names"], serde_json::json!({}));
+        assert_eq!(merged["workspace"]["comments"], serde_json::json!({}));
+        let restored = Workspace::from_extras(&merged);
+        assert!(restored.shield.restricted_token);
+        assert_eq!(restored.shield.timeout_secs, 0);
     }
 }
